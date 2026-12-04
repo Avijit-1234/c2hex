@@ -1,6 +1,9 @@
+
 [package]
 name = "c2hex"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
+rfd = "0.15"
