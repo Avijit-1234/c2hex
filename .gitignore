@@ -1,0 +1,19 @@
+﻿# Rust build artifacts
+/target/
+
+# Local scratch notes
+project_idea.txt
+Untitled.txt
+
+# Compiled 8051 outputs & OS junk
+*.hex
+*.ihx
+*.asm
+*.lst
+*.rel
+*.rst
+*.sym
+*.lk
+*.map
+*.mem
+Thumbs.db
