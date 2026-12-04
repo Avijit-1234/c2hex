@@ -1,6 +1,10 @@
 ﻿use crate::compiler;
+use crate::config::AppConfig;
+use crate::toolchain::{self, ManagerEvent, ToolchainStatus};
 use eframe::egui;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 #[derive(PartialEq, Default)]
 enum Tab {
@@ -29,10 +33,14 @@ pub struct C2HexApp {
     compile_state: CompileState,
     sdcc_status: String,
     sdcc_available: bool,
+    toolchain_status: ToolchainStatus,
+    manager_busy: bool,
+    manager_msg: Option<(bool, String)>,
+    manager_rx: Option<Receiver<ManagerEvent>>,
 }
 
-impl Default for C2HexApp {
-    fn default() -> Self {
+impl C2HexApp {
+    pub fn from_config(cfg: AppConfig) -> Self {
         let (sdcc_available, sdcc_status) = match compiler::find_sdcc() {
             Some(bins) => (true, bins.source_label),
             None => (false, "SDCC Not Installed".to_string()),
@@ -40,58 +48,71 @@ impl Default for C2HexApp {
 
         Self {
             active_tab: Tab::Compiler,
-            dark_mode: false,
-            clean_intermediates: true,
+            dark_mode: cfg.dark_mode,
+            clean_intermediates: cfg.clean_intermediates,
             selected_file: None,
-            output_dir: None,
+            output_dir: cfg.last_output_dir,
             compile_state: CompileState::Idle,
             sdcc_status,
             sdcc_available,
+            toolchain_status: toolchain::inspect_status(),
+            manager_busy: false,
+            manager_msg: None,
+            manager_rx: None,
         }
     }
-}
 
-impl eframe::App for C2HexApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.handle_dropped_files(ui);
-
-        egui::Panel::top("top_nav").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading("C2Hex");
-                ui.separator();
-                ui.selectable_value(&mut self.active_tab, Tab::Compiler, "Compiler");
-                ui.selectable_value(&mut self.active_tab, Tab::SdccManager, "SDCC Manager");
-                ui.selectable_value(&mut self.active_tab, Tab::Settings, "Settings");
-            });
-            ui.add_space(4.0);
-        });
-
-        egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.horizontal(|ui| {
-                let color = if self.sdcc_available {
-                    egui::Color32::from_rgb(0, 150, 70)
-                } else {
-                    egui::Color32::from_rgb(200, 110, 0)
-                };
-                ui.label(egui::RichText::new(&self.sdcc_status).color(color).strong());
-            });
-            ui.add_space(2.0);
-        });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.add_space(6.0);
-            match self.active_tab {
-                Tab::Compiler => self.ui_compiler(ui),
-                Tab::SdccManager => self.ui_sdcc_manager(ui),
-                Tab::Settings => self.ui_settings(ui),
-            }
-        });
+    fn save_config(&self) {
+        AppConfig {
+            dark_mode: self.dark_mode,
+            clean_intermediates: self.clean_intermediates,
+            last_output_dir: self.output_dir.clone(),
+        }
+        .save();
     }
-}
 
-impl C2HexApp {
+    fn refresh_toolchain_state(&mut self) {
+        self.toolchain_status = toolchain::inspect_status();
+        match compiler::find_sdcc() {
+            Some(bins) => {
+                self.sdcc_available = true;
+                self.sdcc_status = bins.source_label;
+            }
+            None => {
+                self.sdcc_available = false;
+                self.sdcc_status = "SDCC Not Installed".to_string();
+            }
+        }
+    }
+
+    fn poll_manager(&mut self, ui: &egui::Ui) {
+        let mut finished = false;
+        if let Some(rx) = &self.manager_rx {
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    ManagerEvent::Progress(msg) => {
+                        self.manager_msg = Some((true, msg));
+                    }
+                    ManagerEvent::Finished(result) => {
+                        finished = true;
+                        self.manager_busy = false;
+                        match result {
+                            Ok(msg) => self.manager_msg = Some((true, msg)),
+                            Err(err) => self.manager_msg = Some((false, err)),
+                        }
+                    }
+                }
+            }
+        }
+
+        if finished {
+            self.manager_rx = None;
+            self.refresh_toolchain_state();
+        } else if self.manager_busy {
+            ui.ctx().request_repaint();
+        }
+    }
+
     fn handle_dropped_files(&mut self, ui: &egui::Ui) {
         let dropped = ui.ctx().input(|i| i.raw.dropped_files.clone());
         if let Some(file) = dropped.first() {
@@ -121,6 +142,7 @@ impl C2HexApp {
         self.selected_file = None;
         self.output_dir = None;
         self.compile_state = CompileState::Idle;
+        self.save_config();
     }
 
     fn ui_compiler(&mut self, ui: &mut egui::Ui) {
@@ -185,6 +207,7 @@ impl C2HexApp {
             if ui.button("Change").clicked() {
                 if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                     self.output_dir = Some(dir);
+                    self.save_config();
                 }
             }
         });
@@ -289,15 +312,125 @@ impl C2HexApp {
     }
 
     fn ui_sdcc_manager(&mut self, ui: &mut egui::Ui) {
-        ui.heading("SDCC Manager (User-Level)");
-        ui.label("Isolated path: %LOCALAPPDATA%\\C2Hex\\toolchain\\sdcc");
-        ui.add_space(12.0);
+        ui.heading("SDCC Manager (User-Level Only)");
+        ui.label("Manages an isolated SDCC copy inside %LOCALAPPDATA%\\C2Hex without admin rights or touching external installs.");
+        ui.add_space(8.0);
+
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Isolated Toolchain:").strong());
+                if self.toolchain_status.isolated_installed {
+                    ui.label(
+                        egui::RichText::new("Installed & Verified")
+                            .color(egui::Color32::from_rgb(0, 150, 70))
+                            .strong(),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("Not Installed")
+                            .color(egui::Color32::from_rgb(200, 110, 0))
+                            .strong(),
+                    );
+                }
+            });
+
+            if let Some(ver) = &self.toolchain_status.isolated_version {
+                ui.label(egui::RichText::new(ver).small().monospace());
+            }
+
+            ui.label(
+                egui::RichText::new(format!(
+                    "Location: {}",
+                    self.toolchain_status.isolated_dir.display()
+                ))
+                .small()
+                .monospace(),
+            );
+
+            ui.label(
+                egui::RichText::new(format!(
+                    "HKCU Registry Key: {}",
+                    if self.toolchain_status.registry_tracked {
+                        "HKCU\\Software\\C2Hex (Present)"
+                    } else {
+                        "None"
+                    }
+                ))
+                .small()
+                .monospace(),
+            );
+
+            if let Some(ext) = &self.toolchain_status.external_sdcc {
+                ui.add_space(4.0);
+                ui.label(format!("External SDCC detected (untouched): {ext}"));
+            }
+        });
+
+        ui.add_space(10.0);
 
         ui.horizontal(|ui| {
-            let _ = ui.button("Install SDCC");
-            let _ = ui.button("Verify / Repair");
-            let _ = ui.button("Uninstall SDCC");
+            let install_label = if self.toolchain_status.isolated_installed {
+                "Reinstall / Repair SDCC"
+            } else {
+                "Install SDCC (Isolated)"
+            };
+
+            if ui
+                .add_enabled(!self.manager_busy, egui::Button::new(install_label))
+                .clicked()
+            {
+                let (tx, rx) = mpsc::channel();
+                self.manager_rx = Some(rx);
+                self.manager_busy = true;
+                self.manager_msg = Some((true, "Starting SDCC installation...".to_string()));
+                thread::spawn(move || toolchain::install_or_repair(tx));
+            }
+
+            let can_uninstall = !self.manager_busy
+                && (self.toolchain_status.isolated_installed
+                    || self.toolchain_status.isolated_dir.exists()
+                    || self.toolchain_status.registry_tracked);
+
+            if ui
+                .add_enabled(can_uninstall, egui::Button::new("Thorough Uninstall"))
+                .clicked()
+            {
+                let (tx, rx) = mpsc::channel();
+                self.manager_rx = Some(rx);
+                self.manager_busy = true;
+                self.manager_msg = Some((true, "Running thorough user-level cleanup...".to_string()));
+                thread::spawn(move || toolchain::uninstall_thorough(tx));
+            }
+
+            if ui
+                .add_enabled(!self.manager_busy, egui::Button::new("Refresh Status"))
+                .clicked()
+            {
+                self.refresh_toolchain_state();
+            }
         });
+
+        if self.manager_busy {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Working in background (do not close)...");
+            });
+        }
+
+        if let Some((ok, msg)) = &self.manager_msg {
+            ui.add_space(8.0);
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                let color = if *ok {
+                    egui::Color32::from_rgb(0, 150, 70)
+                } else {
+                    egui::Color32::from_rgb(200, 40, 40)
+                };
+                ui.label(egui::RichText::new(msg.as_str()).color(color).monospace());
+            });
+        }
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
@@ -310,12 +443,68 @@ impl C2HexApp {
             } else {
                 ui.ctx().set_visuals(egui::Visuals::light());
             }
+            self.save_config();
         }
 
         ui.add_space(6.0);
-        ui.checkbox(
-            &mut self.clean_intermediates,
-            "Auto-clean intermediate files (.asm, .lst, .rel, .ihx, etc.)",
+        if ui
+            .checkbox(
+                &mut self.clean_intermediates,
+                "Auto-clean intermediate files (.asm, .lst, .rel, .ihx, etc.)",
+            )
+            .changed()
+        {
+            self.save_config();
+        }
+
+        ui.add_space(12.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Config file: {}",
+                AppConfig::config_path().display()
+            ))
+            .monospace(),
         );
+    }
+}
+
+impl eframe::App for C2HexApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_manager(ui);
+        self.handle_dropped_files(ui);
+
+        egui::Panel::top("top_nav").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("C2Hex");
+                ui.separator();
+                ui.selectable_value(&mut self.active_tab, Tab::Compiler, "Compiler");
+                ui.selectable_value(&mut self.active_tab, Tab::SdccManager, "SDCC Manager");
+                ui.selectable_value(&mut self.active_tab, Tab::Settings, "Settings");
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::bottom("status_bar").show(ui, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let color = if self.sdcc_available {
+                    egui::Color32::from_rgb(0, 150, 70)
+                } else {
+                    egui::Color32::from_rgb(200, 110, 0)
+                };
+                ui.label(egui::RichText::new(&self.sdcc_status).color(color).strong());
+            });
+            ui.add_space(2.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.add_space(6.0);
+            match self.active_tab {
+                Tab::Compiler => self.ui_compiler(ui),
+                Tab::SdccManager => self.ui_sdcc_manager(ui),
+                Tab::Settings => self.ui_settings(ui),
+            }
+        });
     }
 }
