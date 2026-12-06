@@ -13,11 +13,12 @@ Portable, zero-admin Windows GUI to compile 8051 C source files into Intel `.hex
 2. Run `c2hex.exe`, open the **SDCC Manager** tab, and click **Install SDCC (Isolated)**.
 3. Switch to the **Compiler** tab, drop your `.c` file, and click **COMPILE TO HEX**.
 
-## Note on 8051 Syntax (SDCC vs Keil)
-C2Hex uses **SDCC**, which differs slightly from Keil C51 for hardware registers:
-- Header: `#include <8051.h>` (instead of `<reg51.h>`)
-- Single pin: `__sbit __at (0x90) LED;` or built-in `P1_0` (instead of `sbit LED = P1^0;`)
-- Interrupts: `void timer0(void) __interrupt(1)` (instead of `interrupt 1`)
+## Syntax Modes (SDCC & Experimental Keil C51)
+- **SDCC (Default):** Compiles standard SDCC 8051 C directly (`<8051.h>`, `__sbit`, `__interrupt(n)`).
+- **Keil (Experimental):** Auto-translates common Keil C51 syntax into SDCC on a temporary copy without modifying your `.c` file:
+  - Headers: `<reg51.h>`, `<reg52.h>`, `<at89x51.h>`, `<at89s52.h>`, `<intrins.h>`, `<absacc.h>`
+  - Declarations: `sfr`, `sfr16`, `sbit`, `_at_`, `code`/`xdata`/`idata`/`pdata`/`bdata`/`bit`, `interrupt n`, `using n`, `reentrant`
+  - Delay loops: preserves empty `for` and countdown `while` loops against SDCC optimization
 
 ## Build from Source
 ```powershell

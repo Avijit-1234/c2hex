@@ -9,12 +9,21 @@ enum Token {
 }
 
 pub fn translate_keil_to_sdcc(src: &str) -> String {
+    let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
     let tokens = tokenize(src);
+    let empty_loops = find_empty_delay_loops(&tokens);
     let mut sfr_addrs = default_sfr_map();
-    let mut out = String::with_capacity(src.len() + 256);
+    let mut out = String::with_capacity(src.len() + 512);
 
     let mut i = 0;
     while i < tokens.len() {
+        if let Some(&end_idx) = empty_loops.get(&i) {
+            out.push_str("{ __asm nop __endasm; }");
+            push_preserved_newlines(&tokens[i..=end_idx], &mut out);
+            i = end_idx + 1;
+            continue;
+        }
+
         match &tokens[i] {
             Token::Trivia(t) => {
                 out.push_str(t);
@@ -25,61 +34,70 @@ pub fn translate_keil_to_sdcc(src: &str) -> String {
                 i += 1;
             }
             Token::Ident(ident) => {
-                if ident == "sfr" {
-                    if let Some((replacement, end_idx)) =
-                        try_translate_sfr(&tokens, i, &mut sfr_addrs, false)
-                    {
-                        out.push_str(&replacement);
-                        push_preserved_newlines(&tokens[i..=end_idx], &mut out);
-                        i = end_idx + 1;
-                        continue;
-                    }
-                } else if ident == "sfr16" {
-                    if let Some((replacement, end_idx)) =
-                        try_translate_sfr(&tokens, i, &mut sfr_addrs, true)
-                    {
-                        out.push_str(&replacement);
-                        push_preserved_newlines(&tokens[i..=end_idx], &mut out);
-                        i = end_idx + 1;
-                        continue;
-                    }
-                } else if ident == "sbit" {
-                    if let Some((replacement, end_idx)) = try_translate_sbit(&tokens, i, &sfr_addrs)
-                    {
-                        out.push_str(&replacement);
-                        push_preserved_newlines(&tokens[i..=end_idx], &mut out);
-                        i = end_idx + 1;
-                        continue;
-                    }
-                } else if ident == "interrupt" || ident == "using" {
-                    if let Some((num, end_idx)) = try_match_attr_number(&tokens, i) {
-                        out.push_str("__");
-                        out.push_str(ident);
-                        out.push('(');
-                        out.push_str(&num);
-                        out.push(')');
-                        push_preserved_newlines(&tokens[i..=end_idx], &mut out);
-                        i = end_idx + 1;
-                        continue;
-                    }
-                } else if !is_member_access(&tokens, i) {
-                    match ident.as_str() {
-                        "code" | "xdata" | "idata" | "pdata" | "bdata" | "data" | "bit" => {
-                            if is_qualifier_or_type_position(&tokens, i) {
-                                out.push_str("__");
-                                out.push_str(ident);
-                                i += 1;
-                                continue;
-                            }
+                if !is_member_access(&tokens, i) {
+                    if ident == "sfr" {
+                        if let Some((replacement, end_idx)) =
+                            try_translate_sfr(&tokens, i, &mut sfr_addrs, false)
+                        {
+                            out.push_str(&replacement);
+                            push_preserved_newlines(&tokens[i..=end_idx], &mut out);
+                            i = end_idx + 1;
+                            continue;
                         }
-                        "reentrant" => {
-                            if is_reentrant_position(&tokens, i) {
-                                out.push_str("__reentrant");
-                                i += 1;
-                                continue;
-                            }
+                    } else if ident == "sfr16" {
+                        if let Some((replacement, end_idx)) =
+                            try_translate_sfr(&tokens, i, &mut sfr_addrs, true)
+                        {
+                            out.push_str(&replacement);
+                            push_preserved_newlines(&tokens[i..=end_idx], &mut out);
+                            i = end_idx + 1;
+                            continue;
                         }
-                        _ => {}
+                    } else if ident == "sbit" {
+                        if let Some((replacement, end_idx)) =
+                            try_translate_sbit(&tokens, i, &sfr_addrs)
+                        {
+                            out.push_str(&replacement);
+                            push_preserved_newlines(&tokens[i..=end_idx], &mut out);
+                            i = end_idx + 1;
+                            continue;
+                        }
+                    } else if ident == "interrupt" || ident == "using" {
+                        if let Some((num, end_idx)) = try_match_attr_number(&tokens, i) {
+                            out.push_str("__");
+                            out.push_str(ident);
+                            out.push('(');
+                            out.push_str(&num);
+                            out.push(')');
+                            push_preserved_newlines(&tokens[i..=end_idx], &mut out);
+                            i = end_idx + 1;
+                            continue;
+                        }
+                    } else {
+                        match ident.as_str() {
+                            "code" | "xdata" | "idata" | "pdata" | "bdata" | "data" | "bit" => {
+                                if is_qualifier_or_type_position(&tokens, i) {
+                                    out.push_str("__");
+                                    out.push_str(ident);
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                            "reentrant" => {
+                                if is_reentrant_position(&tokens, i) {
+                                    out.push_str("__reentrant");
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    if let Some((replacement, end_idx)) = try_translate_at_decl(&tokens, i) {
+                        out.push_str(&replacement);
+                        i = end_idx + 1;
+                        continue;
                     }
                 }
 
@@ -140,7 +158,11 @@ fn tokenize(src: &str) -> Vec<Token> {
                     line += 1;
                     continue;
                 }
-                if chars[i] == '\\' && i + 2 < len && chars[i + 1] == '\r' && chars[i + 2] == '\n' {
+                if chars[i] == '\\'
+                    && i + 2 < len
+                    && chars[i + 1] == '\r'
+                    && chars[i + 2] == '\n'
+                {
                     text.push('\\');
                     text.push('\r');
                     text.push('\n');
@@ -280,7 +302,6 @@ fn translate_preprocessor(text: &str, line: usize) -> String {
         return text.to_string();
     };
 
-    // Ensure "include" is not part of a longer directive
     if after_inc
         .chars()
         .next()
@@ -300,17 +321,197 @@ fn translate_preprocessor(text: &str, line: usize) -> String {
     };
 
     match header_name.trim().to_ascii_lowercase().as_str() {
-        "reg51.h" | "regx51.h" | "at89x51.h" | "at89c51.h" => "#include <8051.h>".to_string(),
-        "reg52.h" | "regx52.h" | "at89x52.h" | "at89c52.h" => "#include <8052.h>".to_string(),
+        "reg51.h" | "regx51.h" | "at89x51.h" | "at89c51.h" | "at89s51.h" | "89c51.h"
+        | "89s51.h" => "#include <8051.h>".to_string(),
+        "reg52.h" | "regx52.h" | "at89x52.h" | "at89c52.h" | "at89s52.h" | "89c52.h"
+        | "89s52.h" => format!(
+            "#include <8052.h>\n\
+             #ifndef CPRL2\n\
+             #define CPRL2 CP_RL2\n\
+             #endif\n\
+             #ifndef CT2\n\
+             #define CT2 C_T2\n\
+             #endif\n\
+             #line {}",
+            line + 1
+        ),
         "intrins.h" => format!(
             "#define _nop_() __asm nop __endasm\n\
-             static unsigned char _crol_(unsigned char v, unsigned char n) {{ n &= 7; return (unsigned char)((v << n) | (v >> (8 - n))); }}\n\
-             static unsigned char _cror_(unsigned char v, unsigned char n) {{ n &= 7; return (unsigned char)((v >> n) | (v << (8 - n))); }}\n\
+             static inline unsigned char _crol_(unsigned char v, unsigned char n) {{ n &= 7; return n ? (unsigned char)((v << n) | (v >> (8 - n))) : v; }}\n\
+             static inline unsigned char _cror_(unsigned char v, unsigned char n) {{ n &= 7; return n ? (unsigned char)((v >> n) | (v << (8 - n))) : v; }}\n\
+             static inline unsigned int _irol_(unsigned int v, unsigned char n) {{ n &= 15; return n ? (unsigned int)((v << n) | (v >> (16 - n))) : v; }}\n\
+             static inline unsigned int _iror_(unsigned int v, unsigned char n) {{ n &= 15; return n ? (unsigned int)((v >> n) | (v << (16 - n))) : v; }}\n\
+             static inline unsigned long _lrol_(unsigned long v, unsigned char n) {{ n &= 31; return n ? (unsigned long)((v << n) | (v >> (32 - n))) : v; }}\n\
+             static inline unsigned long _lror_(unsigned long v, unsigned char n) {{ n &= 31; return n ? (unsigned long)((v >> n) | (v << (32 - n))) : v; }}\n\
+             #line {}",
+            line + 1
+        ),
+        "absacc.h" => format!(
+            "#define CBYTE ((unsigned char volatile __code *) 0)\n\
+             #define DBYTE ((unsigned char volatile __data *) 0)\n\
+             #define PBYTE ((unsigned char volatile __pdata *) 0)\n\
+             #define XBYTE ((unsigned char volatile __xdata *) 0)\n\
+             #define CWORD ((unsigned int volatile __code *) 0)\n\
+             #define DWORD ((unsigned int volatile __data *) 0)\n\
+             #define PWORD ((unsigned int volatile __pdata *) 0)\n\
+             #define XWORD ((unsigned int volatile __xdata *) 0)\n\
              #line {}",
             line + 1
         ),
         _ => text.to_string(),
     }
+}
+
+fn find_empty_delay_loops(tokens: &[Token]) -> HashMap<usize, usize> {
+    let mut map = HashMap::new();
+
+    for i in 0..tokens.len() {
+        let is_for = matches!(&tokens[i], Token::Ident(s) if s == "for")
+            && !is_member_access(tokens, i);
+        let is_while = matches!(&tokens[i], Token::Ident(s) if s == "while")
+            && !is_member_access(tokens, i);
+
+        if !is_for && !is_while {
+            continue;
+        }
+
+        if is_while && is_do_while(tokens, i) {
+            continue;
+        }
+
+        let Some(open_paren) = next_sig(tokens, i) else {
+            continue;
+        };
+        if !matches!(tokens[open_paren], Token::Punct('(')) {
+            continue;
+        }
+
+        let Some(close_paren) = find_matching_delim(tokens, open_paren, '(', ')') else {
+            continue;
+        };
+
+        // For `while`, only protect counter delays (`while (n--);` / `while (--n);`)
+        // so hardware polling (`while (TF0 == 0);`) and `while (1);` stay untouched.
+        if is_while && !has_inc_or_dec(&tokens[open_paren + 1..close_paren]) {
+            continue;
+        }
+
+        let Some(body_start) = next_sig(tokens, close_paren) else {
+            continue;
+        };
+
+        match tokens[body_start] {
+            Token::Punct(';') => {
+                map.insert(body_start, body_start);
+            }
+            Token::Punct('{') => {
+                if let Some(after_brace) = next_sig(tokens, body_start) {
+                    if matches!(tokens[after_brace], Token::Punct('}')) {
+                        map.insert(body_start, after_brace);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    map
+}
+
+fn is_do_while(tokens: &[Token], while_idx: usize) -> bool {
+    let Some(prev) = prev_sig(tokens, while_idx) else {
+        return false;
+    };
+
+    match tokens[prev] {
+        Token::Punct('}') => {
+            if let Some(open_brace) = find_matching_delim_backward(tokens, prev, '{', '}') {
+                return prev_sig(tokens, open_brace)
+                    .is_some_and(|p| matches!(&tokens[p], Token::Ident(s) if s == "do"));
+            }
+            false
+        }
+        Token::Punct(';') => {
+            let mut k = prev;
+            let mut paren_depth = 0usize;
+            while let Some(p) = prev_sig(tokens, k) {
+                match &tokens[p] {
+                    Token::Punct(')') => paren_depth += 1,
+                    Token::Punct('(') => {
+                        if paren_depth == 0 {
+                            return false;
+                        }
+                        paren_depth -= 1;
+                    }
+                    Token::Punct(';') | Token::Punct('{') | Token::Punct('}')
+                        if paren_depth == 0 =>
+                    {
+                        return false;
+                    }
+                    Token::Ident(s) if paren_depth == 0 && s == "do" => {
+                        return !is_member_access(tokens, p);
+                    }
+                    _ => {}
+                }
+                k = p;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn has_inc_or_dec(slice: &[Token]) -> bool {
+    slice.windows(2).any(|w| {
+        matches!(
+            (&w[0], &w[1]),
+            (Token::Punct('+'), Token::Punct('+')) | (Token::Punct('-'), Token::Punct('-'))
+        )
+    })
+}
+
+fn find_matching_delim(
+    tokens: &[Token],
+    open_idx: usize,
+    open: char,
+    close: char,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if let Token::Punct(c) = tok {
+            if *c == open {
+                depth += 1;
+            } else if *c == close {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_matching_delim_backward(
+    tokens: &[Token],
+    close_idx: usize,
+    open: char,
+    close: char,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for idx in (0..=close_idx).rev() {
+        if let Token::Punct(c) = tokens[idx] {
+            if c == close {
+                depth += 1;
+            } else if c == open {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn next_sig(tokens: &[Token], mut idx: usize) -> Option<usize> {
@@ -341,9 +542,8 @@ fn is_member_access(tokens: &[Token], idx: usize) -> bool {
     };
     match tokens[prev] {
         Token::Punct('.') => true,
-        Token::Punct('>') => {
-            prev_sig(tokens, prev).is_some_and(|p| matches!(tokens[p], Token::Punct('-')))
-        }
+        Token::Punct('>') => prev_sig(tokens, prev)
+            .is_some_and(|p| matches!(tokens[p], Token::Punct('-'))),
         _ => false,
     }
 }
@@ -352,14 +552,126 @@ fn is_qualifier_or_type_position(tokens: &[Token], idx: usize) -> bool {
     let Some(next) = next_sig(tokens, idx) else {
         return false;
     };
-    matches!(tokens[next], Token::Ident(_) | Token::Punct('*'))
+
+    match &tokens[next] {
+        Token::Ident(s) => s != "_at_",
+        Token::Punct('*') => {
+            let after_star = next_sig(tokens, next);
+            if after_star.is_some_and(|a| matches!(tokens[a], Token::Number(_))) {
+                return false;
+            }
+            match prev_sig(tokens, idx) {
+                Some(prev) => match &tokens[prev] {
+                    Token::Ident(s) => !matches!(s.as_str(), "return" | "case" | "else" | "do"),
+                    Token::Punct('*') => true,
+                    _ => false,
+                },
+                None => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 fn is_reentrant_position(tokens: &[Token], idx: usize) -> bool {
     let Some(next) = next_sig(tokens, idx) else {
         return false;
     };
-    matches!(tokens[next], Token::Punct(';') | Token::Punct('{'))
+    let valid_next = matches!(tokens[next], Token::Punct(';') | Token::Punct('{'));
+    if !valid_next {
+        return false;
+    }
+    prev_sig(tokens, idx)
+        .is_some_and(|p| matches!(tokens[p], Token::Punct(')') | Token::Number(_)))
+}
+
+fn try_translate_at_decl(tokens: &[Token], ident_idx: usize) -> Option<(String, usize)> {
+    let mut decl_end = ident_idx;
+    while let Some(next) = next_sig(tokens, decl_end) {
+        if matches!(tokens[next], Token::Punct('[')) {
+            decl_end = find_matching_delim(tokens, next, '[', ']')?;
+        } else {
+            break;
+        }
+    }
+
+    let at_idx = next_sig(tokens, decl_end)?;
+    if !matches!(&tokens[at_idx], Token::Ident(s) if s == "_at_") {
+        return None;
+    }
+
+    let addr_start = next_sig(tokens, at_idx)?;
+    let mut cursor = addr_start;
+    let mut paren_depth = 0usize;
+    let mut addr_end = None;
+
+    while cursor < tokens.len() {
+        match &tokens[cursor] {
+            Token::Trivia(_) => {}
+            Token::Punct('(') => {
+                paren_depth += 1;
+                addr_end = Some(cursor);
+            }
+            Token::Punct(')') => {
+                if paren_depth == 0 {
+                    return None;
+                }
+                paren_depth -= 1;
+                addr_end = Some(cursor);
+            }
+            Token::Punct(';') | Token::Punct(',') if paren_depth == 0 => {
+                break;
+            }
+            Token::Punct('{') | Token::Punct('}') | Token::Punct('=') if paren_depth == 0 => {
+                return None;
+            }
+            Token::Preprocessor { .. } => return None,
+            _ => {
+                addr_end = Some(cursor);
+            }
+        }
+        cursor += 1;
+    }
+
+    if paren_depth != 0 || cursor >= tokens.len() {
+        return None;
+    }
+
+    let addr_end = addr_end?;
+    let mut addr_text = String::new();
+    for tok in &tokens[addr_start..=addr_end] {
+        match tok {
+            Token::Trivia(t) => {
+                if t.contains('\n') || t.contains('\r') {
+                    addr_text.push(' ');
+                } else {
+                    addr_text.push_str(t);
+                }
+            }
+            _ => push_single_token(tok, &mut addr_text),
+        }
+    }
+
+    let addr_trimmed = addr_text.trim();
+    if addr_trimmed.is_empty() {
+        return None;
+    }
+
+    let mut replacement = format!("__at ({addr_trimmed}) ");
+    for tok in &tokens[ident_idx..=decl_end] {
+        push_single_token(tok, &mut replacement);
+    }
+    push_preserved_newlines(&tokens[decl_end + 1..=addr_end], &mut replacement);
+
+    Some((replacement, addr_end))
+}
+
+fn push_single_token(tok: &Token, out: &mut String) {
+    match tok {
+        Token::Ident(s) | Token::Number(s) | Token::Trivia(s) => out.push_str(s),
+        Token::Punct(c) => out.push(*c),
+        Token::Preprocessor { text, .. } => out.push_str(text),
+    }
 }
 
 fn try_translate_sfr(
@@ -392,13 +704,11 @@ fn try_translate_sfr(
         let low = parse_c_int(addr_str)?;
         let sdcc_addr = ((low + 1) << 8) | (low & 0xFF);
         Some((format!("__sfr16 __at (0x{sdcc_addr:04X}) {name};"), semi_i))
+    } else if let Some(val) = parse_c_int(addr_str) {
+        sfr_addrs.insert(name.clone(), val);
+        Some((format!("__sfr __at (0x{val:02X}) {name};"), semi_i))
     } else {
-        if let Some(val) = parse_c_int(addr_str) {
-            sfr_addrs.insert(name.clone(), val);
-            Some((format!("__sfr __at (0x{val:02X}) {name};"), semi_i))
-        } else {
-            Some((format!("__sfr __at ({addr_str}) {name};"), semi_i))
-        }
+        Some((format!("__sfr __at ({addr_str}) {name};"), semi_i))
     }
 }
 
@@ -542,26 +852,82 @@ void timer0(void) interrupt 1 using 2 {
         assert!(out.contains("__bit flag = 0;"));
         assert!(out.contains("void timer0(void) __interrupt(1) __using(2) {"));
         assert!(out.contains("unsigned char data = 0x55;"));
-        assert!(
-            out.contains("P1 = P1 ^ 0x01; // XOR stays intact, word code in comment stays intact")
-        );
+        assert!(out.contains("P1 = P1 ^ 0x01; // XOR stays intact, word code in comment stays intact"));
     }
 
     #[test]
-    fn translates_intrins_and_keeps_strings_untouched() {
+    fn translates_8052_headers_intrins_and_strips_bom() {
+        let input = "\u{FEFF}#include <at89s52.h>\n\
+#include <intrins.h>\n\
+void main(void) {\n\
+    char *s = \"sbit LED = P1^0; code xdata interrupt 1\";\n\
+    _nop_();\n\
+}\n";
+        let out = translate_keil_to_sdcc(input);
+
+        assert!(out.starts_with("#include <8052.h>"));
+        assert!(out.contains("#define CPRL2 CP_RL2"));
+        assert!(out.contains("#define CT2 C_T2"));
+        assert!(out.contains("#line 2"));
+        assert!(out.contains("#define _nop_() __asm nop __endasm"));
+        assert!(out.contains("_irol_("));
+        assert!(out.contains("_iror_("));
+        assert!(out.contains("#line 3"));
+        assert!(out.contains("\"sbit LED = P1^0; code xdata interrupt 1\""));
+    }
+
+    #[test]
+    fn preserves_empty_delay_loops_without_breaking_polling_or_do_while() {
         let input = "\
-#include <reg52.h>
-#include <intrins.h>
-void main(void) {
-    char *s = \"sbit LED = P1^0; code xdata interrupt 1\";
-    _nop_();
+void delay(unsigned int ms) {
+    unsigned int i, j;
+    for (i = 0; i < ms; i++)
+        for (j = 0; j < 1275; j++);
+    for (i = 0; i < (ms * 2); i++) { /* wait */ }
+    for (i = 0; i < 10; i++) { P1 = i; }
+    while (ms--);
+    while (TF0 == 0);
+    do { P2 = i; } while (i--);
+    do P2 = j; while (j--);
+    if (i) for (j = 0; j < 5; j++); else P1 = 0;
 }
 ";
         let out = translate_keil_to_sdcc(input);
 
-        assert!(out.contains("#include <8052.h>"));
-        assert!(out.contains("#define _nop_() __asm nop __endasm"));
-        assert!(out.contains("#line 3"));
-        assert!(out.contains("\"sbit LED = P1^0; code xdata interrupt 1\""));
+        assert!(out.contains("for (j = 0; j < 1275; j++){ __asm nop __endasm; }"));
+        assert!(out.contains("for (i = 0; i < (ms * 2); i++) { __asm nop __endasm; }"));
+        assert!(out.contains("for (i = 0; i < 10; i++) { P1 = i; }"));
+        assert!(out.contains("while (ms--){ __asm nop __endasm; }"));
+        assert!(out.contains("while (TF0 == 0);"));
+        assert!(out.contains("do { P2 = i; } while (i--);"));
+        assert!(out.contains("do P2 = j; while (j--);"));
+        assert!(out.contains("if (i) for (j = 0; j < 5; j++){ __asm nop __endasm; } else P1 = 0;"));
+    }
+
+    #[test]
+    fn translates_at_declarations_and_guards_qualifiers() {
+        let input = "\
+unsigned char xdata buf[16] _at_ 0x1000;
+unsigned char xdata mat[4][8] _at_ 0x2000;
+unsigned int idata cnt _at_ 0x30;
+unsigned char xdata *ptr;
+void helper(unsigned char data) reentrant;
+void main(void) {
+    unsigned char data = 5;
+    int reentrant = 1;
+    int a = data * 10;
+    int b = (data * reentrant);
+}
+";
+        let out = translate_keil_to_sdcc(input);
+
+        assert!(out.contains("unsigned char __xdata __at (0x1000) buf[16];"));
+        assert!(out.contains("unsigned char __xdata __at (0x2000) mat[4][8];"));
+        assert!(out.contains("unsigned int __idata __at (0x30) cnt;"));
+        assert!(out.contains("unsigned char __xdata *ptr;"));
+        assert!(out.contains("void helper(unsigned char data) __reentrant;"));
+        assert!(out.contains("int reentrant = 1;"));
+        assert!(out.contains("int a = data * 10;"));
+        assert!(out.contains("int b = (data * reentrant);"));
     }
 }
