@@ -76,7 +76,9 @@ impl AppConfig {
                 "last_output_dir" => {
                     if val == "null" {
                         cfg.last_output_dir = None;
-                    } else if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    } else if let Some(inner) =
+                        val.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+                    {
                         let path = PathBuf::from(unescape_json(inner));
                         if path.exists() {
                             cfg.last_output_dir = Some(path);

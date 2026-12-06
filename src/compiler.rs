@@ -1,3 +1,6 @@
+use crate::config::SyntaxMode;
+use crate::keil;
+use crate::toolchain;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -30,8 +33,12 @@ fn silent_cmd(program: &Path) -> Command {
 }
 
 pub fn isolated_sdcc_dir() -> Option<PathBuf> {
-    env::var_os("LOCALAPPDATA")
-        .map(|base| PathBuf::from(base).join("C2Hex").join("toolchain").join("sdcc"))
+    env::var_os("LOCALAPPDATA").map(|base| {
+        PathBuf::from(base)
+            .join("C2Hex")
+            .join("toolchain")
+            .join("sdcc")
+    })
 }
 
 fn scoop_sdcc_exe() -> Option<PathBuf> {
@@ -131,6 +138,7 @@ pub fn compile_c_to_hex(
     c_file: &Path,
     out_dir: &Path,
     clean_intermediates: bool,
+    syntax_mode: SyntaxMode,
 ) -> Result<CompileOutput, String> {
     if !c_file.exists() {
         return Err("Selected .c file no longer exists.".to_string());
@@ -146,42 +154,91 @@ pub fn compile_c_to_hex(
         return Err("Please select a valid .c source file.".to_string());
     }
 
-    let bins = find_sdcc().ok_or_else(|| {
-        "SDCC not found. Install it from the SDCC Manager tab.".to_string()
-    })?;
+    let bins = find_sdcc()
+        .ok_or_else(|| "SDCC not found. Install it from the SDCC Manager tab.".to_string())?;
 
-    fs::create_dir_all(out_dir)
-        .map_err(|e| format!("Could not access output folder: {e}"))?;
+    fs::create_dir_all(out_dir).map_err(|e| format!("Could not access output folder: {e}"))?;
 
     let stem = c_file
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| "Invalid source filename.".to_string())?;
 
-    let abs_c = std::path::absolute(c_file)
-        .map_err(|e| format!("Failed to resolve source path: {e}"))?;
+    let abs_c =
+        std::path::absolute(c_file).map_err(|e| format!("Failed to resolve source path: {e}"))?;
 
-    let source_arg = if c_file.parent().map(|p| p == out_dir).unwrap_or(false) {
-        c_file
-            .file_name()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| abs_c.clone())
-    } else {
-        abs_c
+    let mut temp_keil_file: Option<PathBuf> = None;
+    let mut extra_include_dir: Option<PathBuf> = None;
+
+    let source_arg = match syntax_mode {
+        SyntaxMode::Sdcc => {
+            if c_file.parent().map(|p| p == out_dir).unwrap_or(false) {
+                c_file
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| abs_c.clone())
+            } else {
+                abs_c.clone()
+            }
+        }
+        SyntaxMode::Keil => {
+            let raw_bytes =
+                fs::read(c_file).map_err(|e| format!("Failed to read source file: {e}"))?;
+            let raw_src = String::from_utf8_lossy(&raw_bytes);
+            let translated = keil::translate_keil_to_sdcc(&raw_src);
+
+            let build_dir = toolchain::temp_dir().join("keil_build");
+            fs::create_dir_all(&build_dir)
+                .map_err(|e| format!("Failed to create temp build folder: {e}"))?;
+
+            let temp_c = build_dir.join(format!("{stem}.c"));
+            fs::write(&temp_c, translated)
+                .map_err(|e| format!("Failed to write translated Keil source: {e}"))?;
+
+            extra_include_dir = abs_c.parent().map(|p| p.to_path_buf());
+            temp_keil_file = Some(temp_c.clone());
+            temp_c
+        }
     };
 
     let child_path = build_child_path(&bins.bin_dir);
 
-    let sdcc_out = silent_cmd(&bins.sdcc)
+    let mut sdcc_cmd = silent_cmd(&bins.sdcc);
+    sdcc_cmd
         .env("PATH", &child_path)
         .current_dir(out_dir)
-        .arg("-mmcs51")
+        .arg("-mmcs51");
+
+    if let Some(inc_dir) = &extra_include_dir {
+        sdcc_cmd.arg("-I").arg(inc_dir);
+    }
+
+    let sdcc_out = sdcc_cmd
         .arg(&source_arg)
         .output()
-        .map_err(|e| format!("Failed to run SDCC: {e}"))?;
+        .map_err(|e| format!("Failed to run SDCC: {e}"));
 
-    let stderr = String::from_utf8_lossy(&sdcc_out.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&sdcc_out.stdout).trim().to_string();
+    if let Some(ref temp_c) = temp_keil_file {
+        let _ = fs::remove_file(temp_c);
+        if let Some(parent) = temp_c.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+
+    let sdcc_out = sdcc_out?;
+
+    let mut stderr = String::from_utf8_lossy(&sdcc_out.stderr).trim().to_string();
+    let mut stdout = String::from_utf8_lossy(&sdcc_out.stdout).trim().to_string();
+
+    if let Some(ref temp_c) = temp_keil_file {
+        let temp_str = temp_c.display().to_string();
+        let display_name = c_file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| c_file.display().to_string());
+        stderr = stderr.replace(&temp_str, &display_name);
+        stdout = stdout.replace(&temp_str, &display_name);
+    }
 
     if !sdcc_out.status.success() {
         let msg = if !stderr.is_empty() { stderr } else { stdout };
@@ -209,8 +266,7 @@ pub fn compile_c_to_hex(
     }
 
     let hex_path = out_dir.join(format!("{stem}.hex"));
-    fs::write(&hex_path, &pack_out.stdout)
-        .map_err(|e| format!("Failed to save .hex file: {e}"))?;
+    fs::write(&hex_path, &pack_out.stdout).map_err(|e| format!("Failed to save .hex file: {e}"))?;
 
     if clean_intermediates {
         for ext in ["ihx", "asm", "lst", "rel", "rst", "sym", "lk", "map", "mem"] {

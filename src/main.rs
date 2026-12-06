@@ -1,8 +1,9 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod compiler;
 mod config;
+mod keil;
 mod toolchain;
 
 use app::C2HexApp;
@@ -34,10 +35,9 @@ fn main() -> eframe::Result<()> {
                         TextStyle::Heading,
                         FontId::new(18.0, FontFamily::Proportional),
                     );
-                    style.text_styles.insert(
-                        TextStyle::Body,
-                        FontId::new(13.5, FontFamily::Proportional),
-                    );
+                    style
+                        .text_styles
+                        .insert(TextStyle::Body, FontId::new(13.5, FontFamily::Proportional));
                     style.text_styles.insert(
                         TextStyle::Button,
                         FontId::new(13.0, FontFamily::Proportional),
